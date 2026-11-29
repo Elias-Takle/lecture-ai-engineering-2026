@@ -3,7 +3,7 @@
 ここに書いた関数の docstring と型ヒントが、そのままモデルへの「ツールの説明文」になる。
 説明文を書き換えると、モデルがツールを使うかどうか・どんな引数で呼ぶかが変わる。
 """
-
+import re
 import json
 from functools import cache
 from pathlib import Path
@@ -126,3 +126,26 @@ def search_graph(query: str) -> str:
         return json.dumps({"error": str(e)}, ensure_ascii=False)
     except APIError as e:
         return json.dumps({"error": api_error_message(e.code)}, ensure_ascii=False)
+MAX_QUESTIONS = 5
+
+
+def make_quiz(lecture: int, count: int = 3) -> str:
+    """指定した回の要点から、穴埋め形式のクイズを作る。
+
+    lecture は 1 始まりの回の番号、count は問題数（1〜5）。
+    「第3回のクイズを作って」のように、回を指定してクイズを頼まれたときに使う。
+    """
+    lectures_dir = DATA_DIR / "lectures"
+    available = sorted(int(p.stem) for p in lectures_dir.glob("*.md"))
+    if lecture not in available:
+        return f"第{lecture}回の資料はありません。クイズを作れる回: {', '.join(map(str, available))}"
+    if not 1 <= count <= MAX_QUESTIONS:
+        return f"問題数は 1〜{MAX_QUESTIONS} の範囲で指定してください（指定: {count}）。"
+    text = (lectures_dir / f"{lecture:02d}.md").read_text(encoding="utf-8")
+    points = re.findall(r"^\d+\.\s+\*\*(.+?)\*\*[：:](.+)$", text, flags=re.MULTILINE)
+    if not points:
+        return f"第{lecture}回には、クイズにできる要点の書式がありません。"
+    lines = []
+    for i, (term, explanation) in enumerate(points[:count], 1):
+        lines.append(f"問題{i}: 次の説明に当てはまる言葉は？\n  {explanation.strip()}\n  答え: {term}")
+    return "\n\n".join(lines)
