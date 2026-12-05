@@ -169,3 +169,23 @@
 - **2-2 ② Canary: AI report and my decision:** <FILL: the AI's table, whether it checked `stopReason`, and your decision.>
 - **2-2 ③ Switch: AI report and my decision:** <FILL.>
 - **2-2 AI mistakes or rule-breaking, and differences from doing 2-1 myself:** <FILL.>
+Green passes only if: 0 errors; response time is not more than 2x Blue; answers are not cut off (stopReason is not max_tokens in the logs).
+
+
+Help me switch the simplechat Lambda from Blue to Green using weighted routing on the alias "live".
+Work in simplechat/terraform. Follow the same procedure as section "2-1" in lectures/07/problem.md.
+The current Blue version is 3.
+
+Green change: set maxTokens to 16 in simplechat/lambda/index.py (a deliberately bad Green whose answers get cut off).
+Judgment criteria: 0 errors; response time not more than 2x Blue; answers not cut off (stopReason in the logs is not max_tokens).
+
+You must follow these rules:
+- Stop and report at these 3 points, and do not continue until I write "approved":
+  1. Before the terraform apply that releases Green (report the plan result)
+  2. After the canary check (make a table of calls, errors and response time per version, and propose switch or rollback with reasons)
+  3. Before the terraform apply for the switch (or rollback)
+- Only pass terraform apply a plan file that I approved. Never use -auto-approve.
+- Do not run terraform destroy, any terraform state command, force-unlock, or any command that changes AWS settings directly.
+- Only change terraform.tfvars and the files needed for the Green change. Do not touch lambda_alias.tf, api_gateway.tf, variables.tf or outputs.tf, and do not run git restore on them.
+- Do not write the account ID, email addresses or tokens in your reports.
+- If something is unclear or unexpected, stop and ask instead of guessing.
