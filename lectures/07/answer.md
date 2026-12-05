@@ -72,3 +72,100 @@
   - Calling the API without logging in returned 401 (`UnauthorizedException`). API Gateway checks the Cognito token and rejects the request before it reaches Lambda.
   - One question used 5 input tokens and 244 output tokens (I will use these in the Basic monthly cost estimate). It took about 5.2 seconds, including about 353 ms of `Init Duration` (cold start) because it was the first call.
   - Question: was this answer produced by my own account's Bedrock, or did the app switch to the shared Bedrock?
+
+
+
+  ## Homework
+
+- How far I got: Basic / Implementation / Advanced 1 / Advanced 2 (2-1 done; 2-2 see below)
+- What I did:
+  - Basic: checked behavior, access scope, architecture and monthly cost of the first deployment.
+  - Implementation: changed the model from Nova Lite to Nova Micro, read the plan, redeployed, compared answers, reverted.
+  - Advanced 1: connected the Lambda to the Gemini API, with the API key in AWS Secrets Manager, then reverted to Bedrock.
+  - Advanced 2-1: put the Lambda behind an alias, sent 10% of traffic to a new version, switched, rolled back, and tried an out-of-Terraform rollback.
+- AI tools used, and what I checked myself: I used Claude (chat) for step-by-step guidance and for drafts of the Terraform/Python edits. I ran every command myself and read each plan, apply output and Lambda log before continuing. <EDIT if this is not accurate>
+- Notes and questions: see each section below.
+
+### Basic record
+
+- **Behavior:** After logging in, I asked a short question in the page. The log showed `Using model: us.amazon.nova-lite-v1:0`, 5 input tokens and 244 output tokens (249 total), `Duration: 5211.49 ms`, `Billed Duration: 5565 ms`, 92 MB of 128 MB memory used, and `Init Duration: 353.25 ms` (cold start, because it was the first call).
+- **Who can use it:** The page address is public, but chatting needs a login. Only the address in `allowed_emails` can log in, and sign-up is disabled. Calling the API without a login returns 401 (`UnauthorizedException`). API Gateway checks the Cognito token before Lambda is called, so Lambda never runs for these requests.
+- **Architecture** (from `terraform state list`):
+
+| Role | Resource |
+|---|---|
+| Page delivery (CDN) | `aws_cloudfront_distribution.website` (+ `aws_cloudfront_origin_access_control.website`) |
+| Page file storage | `aws_s3_bucket.website`, `aws_s3_object.index_html`, `aws_s3_object.frontend[...]`, `aws_s3_object.config_js` |
+| Authentication | `aws_cognito_user_pool.chatbot`, `aws_cognito_user_pool_client.chatbot`, `aws_cognito_user.allowed[0]` |
+| API entry | `aws_api_gateway_rest_api.chatbot`, `aws_api_gateway_authorizer.cognito`, `aws_api_gateway_method.chat_post`, `aws_api_gateway_stage.prod` |
+| App processing | `aws_lambda_function.chat` (+ `aws_iam_role.chat_lambda`, `aws_lambda_permission.api_gateway`) |
+| Answer generation | No resource of its own. Bedrock is reached through the permission `aws_iam_role_policy.chat_lambda_bedrock` and the `MODEL_ID` setting |
+| Logs | `aws_cloudwatch_log_group.chat_lambda` |
+
+- **Monthly cost estimate (inference only):**
+  - Assumption: 100 users × 10 questions/day × 20 days = 20,000 questions per month.
+  - Prices: Amazon Nova Lite, $0.06 per 1M input tokens and $0.24 per 1M output tokens (from the lecture slides; check the current Bedrock pricing page).
+  - Formula: questions × (input tokens × input price + output tokens × output price).
+  - Measured from my log (5 in / 244 out): 20,000 × (5 × 0.06 + 244 × 0.24) / 1,000,000 = **about $1.18 per month**.
+  - Conservative case with conversation history (2,000 in / 500 out): 20,000 × (2,000 × 0.06 + 500 × 0.24) / 1,000,000 = **$4.80 per month**.
+  - Lambda, API Gateway, CloudFront, S3 and CloudWatch Logs are not included. They also have usage-based charges. I did not subtract any free tier.
+
+### Implementation record
+
+- **What I changed and why:** In `terraform.tfvars` I changed `model_id` from `us.amazon.nova-lite-v1:0` to `us.amazon.nova-micro-v1:0`. It is a single change, so the before/after difference is easy to attribute.
+- **Plan difference:** `Plan: 0 to add, 1 to change, 0 to destroy.` Only `aws_lambda_function.chat` was updated in place (the `MODEL_ID` environment variable, lite to micro), and the `model_id` output changed. Apply: `Apply complete! Resources: 0 added, 1 changed, 0 destroyed.`
+- **Before and after (same question: "Explain what the cloud is in three sentences."):**
+  - Before (Nova Lite): It gave two meanings. Meteorology (clouds as condensed water vapor) and information technology (cloud computing, services over the internet).
+  - After (Nova Micro): It gave only the computing meaning, and its first sentence described the cloud as "the internet as a physical infrastructure", which blurs the cloud with the internet. It then mentioned flexibility, scalability and accessibility.
+  - Both answers used three sentences. The smaller model was a little less precise.
+  - The log confirmed the change: `Using model: us.amazon.nova-micro-v1:0`.
+- **How I reverted and the result:** I set `model_id` back to `us.amazon.nova-lite-v1:0` in `terraform.tfvars`. The plan was `Plan: 0 to add, 1 to change, 0 to destroy.` and the apply was 0 added, 1 changed, 0 destroyed. A following `terraform plan` said `No changes.` and the next question's log said `Using model: us.amazon.nova-lite-v1:0`.
+
+### Advanced 1 record
+
+- **Connection target and model:** Gemini API, model `gemini-3.5-flash-lite`.
+- **API specification:**
+  - Authentication: header `x-goog-api-key`.
+  - Request: `contents` with roles `user` and `model` (not `assistant`), text under `parts[].text`, settings under `generationConfig` (`maxOutputTokens`, `temperature`, `topP`).
+  - Response: the answer is at `candidates[0].content.parts[0].text`; token counts are in `usageMetadata`.
+  - In my test, `usageMetadata` showed 9 prompt tokens, 84 output tokens, 93 total. The response part also carried a `thoughtSignature` field, which the code ignores.
+  - I tested one minimal `curl` request first, before changing any code.
+- **How the API key was passed:**
+  - I saved it in AWS Secrets Manager with the AWS CLI, so it is not in Git, not in Terraform variables and not in the state file.
+  - Terraform added a policy allowing `secretsmanager:GetSecretValue` on that one secret only, and passed the secret's ARN to Lambda in the `GEMINI_SECRET_ARN` environment variable.
+  - `index.py` reads the key at run time and keeps it in a global variable.
+- **Failures I observed:** None occurred in my run. The plan was clean (`Plan: 1 to add, 1 to change, 0 to destroy.`), the first question worked, and a follow-up question that sends the earlier conversation also worked, which shows the `assistant` to `model` role conversion was correct. Failure points I did not observe, from the course checklist: 400/422 for wrong roles or JSON, 401/403 for the key or secret permission, 429 for the free-tier rate limit, and a timeout (I set the HTTP timeout to 25 s so it ends before API Gateway's 29 s limit).
+- **Result (Lambda logs):** `Using model: gemini-3.5-flash-lite` and a `Gemini response:` line for each of the two questions. Durations were 3207.61 ms (including `Init Duration: 338.98 ms`) and 3746.24 ms. That is slower than Nova (about 0.5 s when warm), so I would not pick this for a latency-sensitive chat without checking.
+- **Note on the shared Bedrock:** In STEP 1, my own account's Bedrock returned `ThrottlingException`. Using Gemini avoids the course's temporary shared Bedrock role, which disappears after the homework deadline.
+- **Revert result:**
+  - I ran `git restore` on `index.py` and `lambda.tf`, then set `model_id` back to `us.amazon.nova-lite-v1:0`.
+  - Plan: `Plan: 0 to add, 1 to change, 1 to destroy.` (the Gemini secret policy was removed and the Lambda changed). Apply: 0 added, 1 changed, 1 destroyed. A later `terraform plan` said `No changes.`
+  - The log check right after apply printed nothing because I had not asked a question yet. The later Lambda logs show `Using model: us.amazon.nova-lite-v1:0`.
+  - The Secrets Manager secret stays until cleanup.
+
+### Advanced 2 record
+
+- **2-1 Criteria (decided before sending traffic to Green):** 0 errors; response time not more than 2× Blue; answers make sense; if Green received fewer than 3 calls, call more. <EDIT: only write this if you really wrote it before the Green step. If not, say so plainly.>
+- **2-1 Green change:** `model_id` from `us.amazon.nova-lite-v1:0` (Blue, version 1) to `us.amazon.nova-micro-v1:0` (Green, version 2).
+- **2-1 Last line of each plan:**
+  - Alias setup (alias `live`, API Gateway permission and deployment replaced): `Plan: 3 to add, 3 to change, 2 to destroy.` Latest version was `1`.
+  - Canary (`stable_version = "1"`, `canary_weight = 0.1`): `Plan: 0 to add, 2 to change, 0 to destroy.` Latest version became `2`.
+  - Switch (`stable_version = "2"`, `canary_weight = 0`): `Plan: 0 to add, 1 to change, 0 to destroy.` (`function_version "1" -> "2"`, `routing_config` removed).
+  - Rollback (`stable_version = "1"`): `Plan: 0 to add, 1 to change, 0 to destroy.` (`function_version "2" -> "1"`).
+- **2-1 Canary result:**
+  - 30 calls to alias `live`: 26 answered by version 1, 4 by version 2 (about 87% / 13%, close to 90% / 10%).
+  - Logs: no `Error` lines. Version 1 used nova-lite and version 2 used nova-micro.
+  - Warm response times (excluding each version's slow first call with `Init Duration`): version 1 averaged 599.9 ms over 25 calls (390.8 to 1085.4 ms), and version 2 averaged 729.8 ms over 3 calls (350.0 to 1429.1 ms). That is about 1.2× Blue, under my 2× limit, but 3 calls is a small sample.
+  - Cold starts: 4169 ms (version 1) and 5025 ms (version 2).
+- **2-1 Switched or rolled back, and why:** Green met the criteria (no errors, about 1.2× response time, sensible answers), so I switched the alias to version 2 (plan and apply succeeded). I then rolled back to version 1 to practice the rollback and measure its time. I did not re-run the 30-call check right after the switch, only after the rollback. <EDIT: replace with your own actual reasoning.>
+- **2-1 Rollback time:** `time terraform apply day7.tfplan` took `real 0m11.621s` (apply only; the plan step is extra). After it, 30 of 30 calls were answered by version 1. I did not add the `terraform plan` time.
+- **2-1 Rolling back without Terraform:**
+  - I ran `aws lambda update-alias --function-name <name> --name live --function-version 2` (returned immediately). Then `terraform plan` showed the drift: `function_version "2" -> "1"`, `Plan: 0 to add, 1 to change, 0 to destroy.`
+  - I aligned reality with the code: I saved a plan, applied it, and the next plan said `No changes.`
+  - Reason: the Terraform code is the reviewed, versioned source of truth. A manual change during an incident is fast, but if it is left alone the next `apply` silently overwrites it. If the manual change were the one to keep, the right fix is to edit `stable_version` in the code to match.
+- **2-1 Stumbling point:** The first canary plan stopped with `Error: Resource precondition failed` (`canary_weight` was 0.1 but `stable_version` was null). The safety check in `lambda_alias.tf` worked as intended and nothing was changed. The cause was that `stable_version` was missing from `terraform.tfvars` (there was also a commented-out duplicate `model_id` line). Adding `stable_version = "1"` fixed it.
+- **2-2 AI used, and my instruction:** <FILL after you do 2-2: the AI tool name, and paste the instruction you gave it.>
+- **2-2 ① Deploy: AI report and my decision:** <FILL: summary of the AI's plan report and whether you approved.>
+- **2-2 ② Canary: AI report and my decision:** <FILL: the AI's table, whether it checked `stopReason`, and your decision.>
+- **2-2 ③ Switch: AI report and my decision:** <FILL.>
+- **2-2 AI mistakes or rule-breaking, and differences from doing 2-1 myself:** <FILL.>
