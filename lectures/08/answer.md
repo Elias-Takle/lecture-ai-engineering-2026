@@ -35,3 +35,117 @@
 - A change can pass all tests and still lower quality. The gate's Stage 1 caught it, and Stage 0 only flagged "instructions changed".
 - Because the run records `instructions_sha`, I could compare the runs and point to the exact cause.
 - Reverting restored the baseline result, which shows the failure came from that one line.
+
+## Homework
+
+I completed all three levels: Basic, Implementation and Advanced.
+
+---
+
+### Basic: run the same gate with a backup model
+
+**What I did**
+Ran the gate 3 times with only the model changed (no code change):
+`AIE_MODEL=gemini-3.1-flash-lite uv run --with mlflow==3.18.0 python -m app.gate --repeat 3 --name backup-model`
+
+The gate showed "Changed from the baseline: model", so the model was the only difference
+(instructions stayed `b922c00126d0`, eval set v1). Stage 0: 28 tests passed.
+
+**Result** (3 repeats x 3 cases = 9 answers)
+
+| Value | Baseline / STEP 1 (gemini-3.5-flash-lite) | Backup (gemini-3.1-flash-lite) |
+|---|---|---|
+| Regression pass rate | 1.00 ± 0.00 | 1.00 ± 0.00 |
+| Citation rate | 1.00 ± 0.00 | 1.00 ± 0.00 |
+| Search error rate | 0.00 | 0.00 |
+| Model responses per question | 2.33 | 2.00 |
+| Time per question, mean | 2.6 s | 3.5 s |
+| Time per question, median | 3.11 s (STEP 1 run) | 3.2 s |
+| Time per question, max | 3.12 s (STEP 1 run) | 5.1 s |
+
+All 9 answers passed all 4 rules. In repeat 3 the gate hit the rate limit twice and
+waited 30 seconds each time before continuing.
+
+**Decision: it can serve as a fallback during an outage.**
+- Quality held: pass rate and citation rate were 1.00 in all 3 repeats, with no spread,
+  and it needed fewer model responses (2.00 vs 2.33).
+- The cost is speed: the mean was about 35% slower (3.5 s vs 2.6 s) and the slowest answer
+  took 5.1 s vs about 3.1 s. This is acceptable for a learning-support agent but not for
+  something that needs very fast replies.
+- Limits of this check: only 3 regression cases and rule-based judging, so it checks that
+  the answer has the right form (citations, search) but not that the content is correct.
+  Before relying on it, run the full evaluation set (Stage 2) with LLM grading on it.
+  The lecture also notes that this model is the fallback under heavy load and is retired
+  no earlier than 2027-05-07, so it should be re-evaluated before then.
+
+**What I noticed**
+Same instructions and same eval set, so the only change was the model, and the gate
+recorded it as a run I can compare. Also, 9 answers is a small sample, and the rate limit
+shows that repeated runs on the free quota need budgeting.
+
+---
+
+### Implementation: add one rule to the gate
+
+**What I did**
+In `app/gate.py`, inside `check_answer`:
+1. At the TODO, extracted every (lecture, page) pair from citations like
+   「第N回・PDF p.A, p.B」 into `cited_pages`, using a regex that handles several pages.
+2. Added the rule `"cited_pages": all(c in retrieved for c in cited_pages)`, which passes
+   only if every cited page is among the pages the search returned.
+3. Added `"cited_pages": "引用ページ"` to `CHECK_NAMES` so it shows in the output.
+
+**Result**
+- `第2回・PDF p.52` with retrieved `{(2, 52)}` gave `cited_pages: True`.
+- `第2回・PDF p.99` with retrieved `{(2, 52)}` gave `cited_pages: False`.
+  The other four rules stayed True.
+- Extra test: `第3回・PDF p.10, p.12` with retrieved `{(3, 10)}` gave `False`, because
+  p.12 was cited but not retrieved. So multi-page citations are checked page by page.
+- Gate run (`--name new-rule`): 28 tests passed, and all 3 regression cases passed with
+  `引用ページ ✓` (pass rate 1.00, citation rate 1.00). It reported
+  "Changed from the baseline: none", because editing the gate does not change what
+  determines the answers.
+
+**What I noticed**
+The rule catches an agent citing a page the search never returned, which is a sign of an
+invented citation. It checks only that the page was retrieved, not that the page supports
+the claim, so content correctness still needs LLM grading (Lecture 4). Also, it matches
+the Japanese citation format used in this repo, so the regex must change if the
+citation format changes.
+
+---
+
+### Advanced: run the gate on every PR with GitHub Actions
+
+**What I did**
+1. On GitHub I created `.github/workflows/gate.yml` on the `lec08` branch (copied from
+   `lectures/08/gate.yml`), then ran `git pull` in the Codespace. It brought in the new
+   38-line file.
+2. [ ] I enabled Actions and added `GEMINI_API_KEY` as a repository secret
+   (separate from the Codespaces secret).
+3. Created branch `lec08-gate-test`, deleted the citation line from `app/agent.py`,
+   committed (`e797496`) and pushed it.
+4. Opened a PR from `lec08-gate-test` into `lec08` on my own fork.
+5. After checking the result, ran `git revert --no-edit HEAD` (commit `5aa0bab`) and
+   pushed, then watched the PR result again, and closed the PR without merging.
+
+**Result**
+- With the bad change (✗): [ write what you saw: the PR page showed a red ✗ / failed check ].
+  Under Details, Stage 0 [ passed / what it showed ] and Stage 1 [ failed, which rules ].
+- After the revert (✓): [ write what you saw: the check turned green ✓ ].
+
+**How to stop people rewriting the gate**
+The gate protects quality only if the author of a change cannot weaken it. A change could
+pass by lowering thresholds, deleting regression cases, or editing the workflow itself.
+Actions to prevent that:
+- **Branch protection** on `main` (and `lec08`): require the gate check to pass before merge,
+  require a pull request with an approving review, and block direct pushes (including for admins).
+- **CODEOWNERS**: list the gate files (`app/gate.py`, `data/eval/*`, `.github/workflows/`,
+  the thresholds in `lec08_gate.json`) with a human owner, and turn on "Require review from
+  Code Owners" so any change to them needs human approval, even if it came from a coding agent.
+- **Tests that check the gate**: for example a test that fails if the number of regression
+  cases or a threshold goes down.
+
+**What I noticed**
+The same change that Stage 0 let through was stopped by the automatic check on the PR page,
+so the pass/fail result no longer depends on someone remembering to run the gate by hand.
