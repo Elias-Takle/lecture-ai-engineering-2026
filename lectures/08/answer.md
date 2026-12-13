@@ -119,33 +119,45 @@ citation format changes.
 
 **What I did**
 1. On GitHub I created `.github/workflows/gate.yml` on the `lec08` branch (copied from
-   `lectures/08/gate.yml`), then ran `git pull` in the Codespace. It brought in the new
-   38-line file.
-2. [ ] I enabled Actions and added `GEMINI_API_KEY` as a repository secret
-   (separate from the Codespaces secret).
+   `lectures/08/gate.yml`), then ran `git pull` in the Codespace.
+2. Enabled Actions and added `GEMINI_API_KEY` as a repository secret (separate from the
+   Codespaces secret).
 3. Created branch `lec08-gate-test`, deleted the citation line from `app/agent.py`,
-   committed (`e797496`) and pushed it.
-4. Opened a PR from `lec08-gate-test` into `lec08` on my own fork.
-5. After checking the result, ran `git revert --no-edit HEAD` (commit `5aa0bab`) and
-   pushed, then watched the PR result again, and closed the PR without merging.
+   committed (`e797496`) and pushed it, and opened PR #9.
+4. Checked the result on the PR page and in the Actions log, then ran
+   `git revert --no-edit HEAD` (commit `5aa0bab`), pushed, and checked the result again.
+5. Closed the PR without merging.
 
 **Result**
-- With the bad change (✗): [ write what you saw: the PR page showed a red ✗ / failed check ].
-  Under Details, Stage 0 [ passed / what it showed ] and Stage 1 [ failed, which rules ].
-- After the revert (✓): [ write what you saw: the check turned green ✓ ].
+- **Bad change (✗):** the check turned red ✗ and the job ended with exit code 1.
+  Stage 0 (tests, no API key) passed with 28 tests and noted that the instructions changed
+  (fingerprint `f5b3ae3f5037`). Stage 1 failed: all 3 regression cases failed the citation and
+  expected-lecture rules (出典 ✗, 根拠の回 ✗), giving a pass rate of 0.00 and a citation
+  rate of 0.00 against a baseline of 1.00. The search rules still passed (検索 ✓,
+  検索エラーなし ✓), so the search worked and the answers just stopped citing pages.
+- **After the revert (✓):** the check turned green ✓. Stage 1 took 1m 16s because it really
+  called the model, and the gate passed, so the change was no longer stopped. The step
+  "notice for a missing API key" was skipped, which shows the secret was found.
+- **First attempt, before the secret:** both runs were green ✓ in about 15-18 s, because
+  only Stage 0 ran. The bad change passed. After I added `GEMINI_API_KEY` and re-ran, the same
+  change failed in Stage 1.
 
 **How to stop people rewriting the gate**
-The gate protects quality only if the author of a change cannot weaken it. A change could
+The gate only protects quality if the author of a change cannot weaken it. A change could
 pass by lowering thresholds, deleting regression cases, or editing the workflow itself.
-Actions to prevent that:
 - **Branch protection** on `main` (and `lec08`): require the gate check to pass before merge,
   require a pull request with an approving review, and block direct pushes (including for admins).
 - **CODEOWNERS**: list the gate files (`app/gate.py`, `data/eval/*`, `.github/workflows/`,
-  the thresholds in `lec08_gate.json`) with a human owner, and turn on "Require review from
-  Code Owners" so any change to them needs human approval, even if it came from a coding agent.
+  and the thresholds in `lec08_gate.json`) with a human owner, and turn on "Require review from
+  Code Owners", so any change to them needs human approval even if a coding agent wrote it.
 - **Tests that check the gate**: for example a test that fails if the number of regression
   cases or a threshold goes down.
 
 **What I noticed**
-The same change that Stage 0 let through was stopped by the automatic check on the PR page,
-so the pass/fail result no longer depends on someone remembering to run the gate by hand.
+- The first green run was a false sense of safety: Stage 0 uses a fake model, so it cannot see
+  missing citations. Without the secret the gate looked healthy but was only partly running.
+  A green check is only meaningful if you know which stages actually ran.
+- Once Stage 1 ran, the same change that the tests allowed was stopped automatically on the PR
+  page, so quality no longer depends on someone remembering to run the gate by hand.
+- Stage 1 costs time and API quota (1m 16s here vs 8 s for Stage 0), which is why the lecture
+  splits the gate into cheap and expensive stages.
